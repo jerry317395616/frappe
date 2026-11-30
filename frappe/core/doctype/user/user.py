@@ -59,7 +59,6 @@ from frappe.www.login import sanitize_redirect
 desk_properties = (
 	"search_bar",
 	"notifications",
-	"list_sidebar",
 	"bulk_actions",
 	"view_switcher",
 	"form_sidebar",
@@ -134,7 +133,6 @@ class User(Document):
 		last_name: DF.Data | None
 		last_password_reset_date: DF.Date | None
 		last_reset_password_key_generated_on: DF.Datetime | None
-		list_sidebar: DF.Check
 		location: DF.Data | None
 		login_after: DF.Int
 		login_before: DF.Int
@@ -1880,7 +1878,9 @@ def impersonate(user: str, reason: str):
 			"doctype": "Activity Log",
 			"user": user,
 			"status": "Success",
-			"subject": _("User {0} impersonated as {1}").format(impersonator, get_fullname(user)),
+			"subject": _("User {0} impersonated as {1}").format(
+				get_user_display_id(frappe.session.user), get_user_display_id(user)
+			),
 			"operation": "Impersonate",
 		}
 	).insert(ignore_permissions=True, ignore_links=True)
@@ -1899,7 +1899,7 @@ def impersonate(user: str, reason: str):
 		user_email = frappe.db.get_value("User", user, "email")
 		email_message = _(
 			"User {0} has started an impersonation session as you. <br><br><b>Reason provided:</b> {1}"
-		).format(escape_html(get_user_display_id(frappe.session.user)), escape_html(reason))
+		).format(escape_html(impersonator), escape_html(reason))
 
 		frappe.sendmail(
 			recipients=[user_email],

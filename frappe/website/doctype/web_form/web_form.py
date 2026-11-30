@@ -990,6 +990,8 @@ def accept(web_form: str, data: str | dict, web_form_request_key: str | None = N
 			frappe.throw(_("You have already submitted a response to this form"))
 		doc = frappe.new_doc(doctype)
 
+	doc.flags.uploaded_by = user
+
 	# Set ignore_mandatory flag if allow_incomplete is enabled
 	if web_form.allow_incomplete:
 		doc.flags.ignore_mandatory = True
@@ -1001,7 +1003,7 @@ def accept(web_form: str, data: str | dict, web_form_request_key: str | None = N
 		value = data.get(fieldname, "")
 
 		if df and df.fieldtype in ("Attach", "Attach Image"):
-			if value and "data:" and "base64" in value:
+			if value and "data:" in value and "base64" in value:
 				files.append((fieldname, value))
 				if not doc.name:
 					doc.set(fieldname, "")
