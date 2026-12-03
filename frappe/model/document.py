@@ -74,7 +74,7 @@ from frappe.utils import (
 )
 from frappe.utils.data import get_absolute_url, get_datetime, get_timedelta, getdate
 from frappe.utils.defaults import get_not_null_defaults
-from frappe.utils.html_utils import has_html_tags, unescape_html
+from frappe.utils.html_utils import escape_unfinished_tags, has_html_tags, unescape_html
 
 if TYPE_CHECKING:
 	from typing import Self
@@ -1533,9 +1533,13 @@ class Document(_DocumentBase):
 				set_workflow_state_on_action(self, workflow, self._action)
 
 	def set_workflow_state_on_cancel(self):
-		from frappe.model.workflow import set_workflow_state_on_action
+		from frappe.model.workflow import set_workflow_state_on_action, validate_docstatus_change
 
 		if workflow := self.meta.get_workflow(self):
+			workflow_doc = frappe.get_cached_doc("Workflow", workflow)
+			state_field = workflow_doc.workflow_state_field
+			if self.get(state_field) == self._doc_before_save.get(state_field):
+				validate_docstatus_change(self, workflow_doc)
 			set_workflow_state_on_action(self, workflow, "cancel")
 
 	def validate_set_only_once(self):
@@ -4016,8 +4020,11 @@ class Document(_DocumentBase):
 			):
 				continue
 
-			else:
+			elif has_html_tags(value):
 				sanitized_value = sanitize_html(value, linkify=df and df.fieldtype == "Text Editor")
+
+			elif df and df.fieldtype in ("Text Editor", "HTML Editor", "Markdown Editor"):
+				sanitized_value = escape_unfinished_tags(value)
 
 			self.set(fieldname, sanitized_value)
 

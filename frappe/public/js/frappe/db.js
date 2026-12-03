@@ -14,7 +14,7 @@ frappe.db = {
 		}
 		if (limit_start != null) query.start = limit_start;
 		if (as_list && !pluck) query.as_dict = 0;
-		const request = call_v2_api("GET", `document/${encodeURIComponent(doctype)}`, query);
+		const request = call_v2_api("QUERY", `document/${encodeURIComponent(doctype)}`, query);
 		return pluck ? request.then((rows) => rows.map((row) => row[pluck])) : request;
 	},
 	exists: function (doctype, nameOrFilters) {
@@ -96,6 +96,11 @@ frappe.db = {
 		// v2 inserts a child row on its own, without saving the parent
 		if (doc.parenttype || frappe.model.is_table(doc.doctype)) {
 			return frappe.xcall("frappe.client.insert", { doc });
+		}
+		// a local doc's name is a placeholder; v2 would keep it as the real name
+		if (doc.__islocal) {
+			doc = { ...doc };
+			delete doc.name;
 		}
 		return call_v2_api("POST", `document/${encodeURIComponent(doc.doctype)}`, doc, {
 			json: true,
@@ -185,14 +190,15 @@ function document_path(doctype, name) {
 
 function call_v2_api(type, path, args = {}, opts = {}) {
 	return new Promise((resolve, reject) => {
-		frappe.call({
-			url: `/api/v2/${path}`,
-			type,
-			args,
-			api_version: "v2",
-			callback: (r) => resolve(r.data),
-			error: (r) => reject(r?.message),
-			...opts,
-		});
+		frappe
+			.call({
+				url: `/api/v2/${path}`,
+				type,
+				args,
+				api_version: "v2",
+				callback: (r) => resolve(r.data),
+				...opts,
+			})
+			.fail(reject);
 	});
 }

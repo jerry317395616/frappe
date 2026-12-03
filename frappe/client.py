@@ -204,17 +204,12 @@ def set_value(doctype: str, name: str | int, fieldname: str | dict[str, Any], va
 
 	values = editable
 
-	# check for child table doctype
-	if not frappe.get_meta(doctype).istable:
+	if frappe.is_table(doctype):
+		doc, _row = update_child_doc(doctype, name, values)
+	else:
 		doc = frappe.get_doc(doctype, name)
 		doc.update(values)
-	else:
-		doc = frappe.db.get_value(doctype, name, ["parenttype", "parent"], as_dict=True)
-		doc = frappe.get_doc(doc.parenttype, doc.parent)
-		child = doc.getone({"doctype": doctype, "name": name})
-		child.update(values)
-
-	doc.save()
+		doc.save()
 
 	return doc.copy_with_fieldlevel_read_permissions().as_dict()
 
@@ -248,6 +243,13 @@ def save(doc: str | dict[str, Any]):
 
 	:param doc: JSON or dict object with the properties of the document to be updated"""
 	doc = frappe.parse_json(doc)
+
+	if frappe.is_table(doc.get("doctype")):
+		if doc.get("__islocal") or not doc.get("name"):
+			_parent, row = insert_child_doc(doc)
+		else:
+			_parent, row = update_child_doc(doc["doctype"], doc["name"], doc)
+		return row.copy_with_fieldlevel_read_permissions().as_dict()
 
 	doc = frappe.get_doc(doc)
 	doc.save()
@@ -310,6 +312,10 @@ def bulk_update(docs: str | list):
 	for doc in docs:
 		doc.pop("flags", None)
 		try:
+			if frappe.is_table(doc["doctype"]):
+				update_child_doc(doc["doctype"], doc["docname"], doc)
+				continue
+
 			existing_doc = frappe.get_doc(doc["doctype"], doc["docname"])
 			existing_doc.update(doc)
 			existing_doc.save()
@@ -430,7 +436,7 @@ def is_document_amended(doctype: str, docname: str | int):
 	return False
 
 
-@frappe.whitelist(methods=["GET", "POST"])
+@frappe.whitelist(methods=["GET", "QUERY"])
 def validate_link_and_fetch(
 	doctype: str,
 	docname: str | int,
@@ -540,16 +546,74 @@ def insert_doc(doc) -> "Document":
 
 	doc = frappe._dict(doc)
 	if frappe.is_table(doc.doctype):
-		if not (doc.parenttype and doc.parent and doc.parentfield):
-			frappe.throw(_("Parenttype, Parent and Parentfield are required to insert a child record"))
-
-		# inserting a child record
-		parent = frappe.get_doc(doc.parenttype, doc.parent)
-		parent.append(doc.parentfield, doc)
-		parent.save()
+		parent, _row = insert_child_doc(doc)
 		return parent
 
 	return frappe.get_doc(doc).insert()
+
+
+def insert_child_doc(doc: dict) -> tuple["Document", "Document"]:
+	"""Insert a child row through its parent and return the parent and the row.
+
+	The parent is saved, so its write permission, docstatus and validation apply."""
+	doc = frappe._dict(doc)
+	if not (doc.parenttype and doc.parent and doc.parentfield):
+		frappe.throw(_("Parenttype, Parent and Parentfield are required to insert a child record"))
+
+	# lock the parent so concurrent inserts into it wait instead of failing the timestamp check
+	parent = frappe.get_doc(doc.parenttype, doc.parent, for_update=True)
+	table_field = parent.meta.get_field(doc.parentfield)
+	if (
+		not table_field
+		or table_field.fieldtype not in frappe.model.table_fields
+		or table_field.options != doc.doctype
+	):
+		frappe.throw(
+			_("{0} is not a valid parentfield for {1}").format(
+				frappe.bold(doc.parentfield), frappe.bold(doc.doctype)
+			),
+			title=_("Invalid Parent Field"),
+		)
+
+	check_table_write_access(parent, table_field)
+
+	# always a new row: a sent name would update an existing row in place
+	doc.pop("name", None)
+	row = parent.append(doc.parentfield, doc)
+	parent.save()
+	return parent, row
+
+
+def update_child_doc(doctype: str, name: str, values: dict) -> tuple["Document", "Document"]:
+	"""Update a child row through its parent and return the parent and the row.
+
+	The parent is saved, so its write permission, docstatus and validation apply.
+	The row stays where it is: fields that place it in a parent are ignored."""
+	placement = frappe.db.get_value(doctype, name, ["parenttype", "parent", "parentfield"], as_dict=True)
+	if not placement:
+		raise frappe.DoesNotExistError(doctype=doctype)
+
+	# lock the parent so concurrent updates to it wait instead of failing the timestamp check
+	parent = frappe.get_doc(placement.parenttype, placement.parent, for_update=True)
+	row = next((row for row in parent.get(placement.parentfield) or [] if str(row.name) == str(name)), None)
+	if not row:
+		raise frappe.DoesNotExistError(doctype=doctype)
+
+	row.check_permission("write")
+	ignored = {"name", "docname", "doctype", "flags", "__islocal", *frappe.model.child_table_fields}
+	row.update({field: value for field, value in values.items() if field not in ignored})
+	parent.save()
+	return parent, row
+
+
+def check_table_write_access(parent: "Document", table_field) -> None:
+	"""Raise if the user cannot write the table at its permlevel: the parent save would undo the change."""
+	if (
+		table_field.permlevel
+		and frappe.session.user != "Administrator"
+		and not parent.has_permlevel_access_to(table_field.fieldname, table_field, permission_type="write")
+	):
+		parent.raise_no_permission_to("write")
 
 
 def delete_doc(doctype, name):
@@ -565,12 +629,22 @@ def delete_doc(doctype, name):
 
 		assert len(values) == 3, "expected parenttype, parent and parentfield for child table row"
 		parenttype, parent, parentfield = values
-		parent = frappe.get_doc(parenttype, parent)
+		meta = frappe.db.exists("DocType", parenttype) and frappe.get_meta(parenttype)
+		table_field = meta and meta.get_field(parentfield)
+		if not (table_field and table_field.options == doctype and frappe.db.exists(parenttype, parent)):
+			# an orphaned row (its parent doctype, table field or parent is gone) is not part of a document
+			frappe.delete_doc(doctype, name, ignore_missing=False)
+			return
+
+		# lock the parent so concurrent deletes from it wait instead of failing the timestamp check
+		parent = frappe.get_doc(parenttype, parent, for_update=True)
 		if not parent.has_permission("write"):
 			raise frappe.DoesNotExistError(doctype=doctype)
 
+		check_table_write_access(parent, table_field)
+
 		for row in parent.get(parentfield):
-			if row.name == name:
+			if str(row.name) == str(name):
 				parent.remove(row)
 				parent.save()
 				break

@@ -496,7 +496,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 					this.make_new_doc();
 				}
 			};
-			const options = this.get_create_options(primary_action);
+			const options = this.get_create_options();
 			const create_button = this.page.set_primary_action(
 				// CSS swaps to the short label below the md breakpoint, so the
 				// button stays right when the window is resized
@@ -548,28 +548,26 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 
 	// The other ways this DocType can be created, offered on the Add button's chevron.
 	// Without one, the Add button stays a plain button.
-	get_create_options(primary_action) {
-		const create = [
-			{
-				label: __("Add manually"),
-				icon: "plus",
-				description: __("Fill in a blank form"),
-				onclick: primary_action,
-			},
-		];
+	get_create_options() {
+		const groups = [];
 		if (this.meta.enable_upload_first_workflow) {
-			create.push({
-				label: __("Upload"),
-				icon: "upload",
-				description: __("Create from PDFs or images"),
-				onclick: () =>
-					frappe.require("upload_first.bundle.js", () =>
-						frappe.ui.form.upload_first(this.doctype)
-					),
+			groups.push({
+				group: __("Create"),
+				hide_label: true,
+				options: [
+					{
+						label: __("Upload"),
+						icon: "upload",
+						description: __("Create from PDFs or images"),
+						onclick: () =>
+							frappe.require("upload_first.bundle.js", () =>
+								frappe.ui.form.upload_first(this.doctype)
+							),
+					},
+				],
 			});
 		}
 
-		const groups = [{ group: __("Create"), hide_label: true, options: create }];
 		if (frappe.model.can_import(this.doctype, null, this.meta)) {
 			groups.push({
 				group: __("Import"),
@@ -585,7 +583,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 			});
 		}
 
-		if (create.length > 1 || groups.length > 1) return groups;
+		if (groups.length) return groups;
 	}
 
 	make_new_doc() {
@@ -1769,6 +1767,12 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 				_value = _value * out_of_ratings;
 			}
 
+			const title_value = strip_html_required
+				? frappe.utils.escape_html(frappe.utils.html2text(cstr(value_display)))
+				: typeof value_display === "string"
+				? _value
+				: frappe.utils.escape_html(_value);
+
 			let masked_fields = frappe.get_meta(this.doctype).masked_fields || [];
 			let is_masked = masked_fields.includes(df.fieldname);
 
@@ -1784,11 +1788,11 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 			} else if (df.fieldtype === "Select") {
 				html = _value
 					? frappe.ui.badge.html({
-							label: __(_value),
-							theme: frappe.utils.guess_colour(_value),
+							label: __(value_display),
+							theme: frappe.utils.guess_colour(value_display),
 							css_class: `${filterable} ellipsis`.trim(),
 							attrs: {
-								"data-filter": `${escaped_fieldname},=,${escaped_value}`,
+								"data-filter": `${fieldname},=,${cstr(value)}`,
 							},
 					  })
 					: "";
@@ -1803,7 +1807,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 				</span>`;
 			} else if (df.fieldtype === "Percent") {
 				return `<div style="width: 100%;"
-					title="${__(label)}: ${frappe.utils.escape_html(_value)}">
+					title="${__(label)}: ${title_value}">
 					${format()}
 				</div>`;
 			} else {
@@ -1814,7 +1818,7 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 			}
 
 			return `<span class="ellipsis"
-				title="${__(label)}: ${frappe.utils.escape_html(_value)}">
+				title="${__(label)}: ${title_value}">
 				${html}
 			</span>`;
 		};
@@ -2721,11 +2725,10 @@ frappe.views.ListView = class ListView extends frappe.views.BaseList {
 		call_args.args.filters.push([this.doctype, "name", "in", names]);
 		call_args.args.start = 0;
 
-		frappe.call(call_args).then(({ message }) => {
-			if (!message) return;
-			const data = frappe.utils.dict(message.keys, message.values);
+		frappe.call(call_args).then((r) => {
+			const data = this.get_rows(r);
 
-			if (!(data && data.length)) {
+			if (!data.length) {
 				// this doc was changed and should not be visible
 				// in the listview according to filters applied
 				// let's remove it manually
